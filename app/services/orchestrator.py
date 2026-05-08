@@ -23,6 +23,7 @@ class Orchestrator:
         self.context = SharedContext(job_id=job_id, query=query)
         self.budget_manager = ContextBudgetManager(self.context)
         self.tools = {}
+        self._latest_outputs: dict[str, dict] = {}
 
     async def _tool_with_retry(self, agent_id: str, tool_name: str, tool_input: dict) -> dict:
         tool = self.tools[tool_name]
@@ -53,6 +54,21 @@ class Orchestrator:
                 break
         return {"selected": attempts[-1]["output"], "attempts": attempts}
 
+    async def _emit_budget_snapshot(self, stream_callback) -> None:
+        await stream_callback(
+            {
+                "type": "context_budget",
+                "data": {
+                    agent_id: {
+                        "max_tokens": budget.max_tokens,
+                        "used_tokens": budget.used_tokens,
+                        "remaining_tokens": budget.remaining,
+                    }
+                    for agent_id, budget in self.context.budgets.items()
+                },
+            }
+        )
+
     async def run(self, stream_callback) -> dict:
         self.tools = {
             "web_search_stub": WebSearchStubTool(),
@@ -71,41 +87,74 @@ class Orchestrator:
         )
         await stream_callback({"type": "routing", "data": route_plan})
 
-        decomp = DecompositionAgent(self.context, self.budget_manager)
-        dep_out = await decomp.run({"query": self.context.query})
-        self.context.timeline.append({"type": "agent_output", "agent_id": "decomposition", "content": dep_out})
-        await stream_callback({"type": "agent", "agent_id": "decomposition", "data": dep_out})
+        for agent_name in route_plan["agent_order"]:
+            if agent_name == "decomposition":
+                decomp = DecompositionAgent(self.context, self.budget_manager)
+                dep_out = await decomp.run({"query": self.context.query})
+                self._latest_outputs["decomposition"] = dep_out
+                self.context.timeline.append({"type": "agent_output", "agent_id": "decomposition", "content": dep_out})
+                await stream_callback({"type": "agent", "agent_id": "decomposition", "data": dep_out})
+                await self._emit_budget_snapshot(stream_callback)
+                continue
 
-        web = await self._tool_with_retry("retrieval", "web_search_stub", {"query": self.context.query})
-        retrieve = RetrievalAugmentedAgent(self.context, self.budget_manager)
-        ret_out = await retrieve.run({"query": self.context.query, "search_results": web["selected"]})
-        self.context.timeline.append({"type": "tool_output", "agent_id": "retrieval", "content": web})
-        self.context.timeline.append({"type": "agent_output", "agent_id": "retrieval", "content": ret_out})
-        await stream_callback({"type": "tool", "tool": "web_search_stub", "data": web["selected"]})
-        await stream_callback({"type": "agent", "agent_id": "retrieval", "data": ret_out})
+            if agent_name == "retrieval":
+                await stream_callback({"type": "tool_in_flight", "tool": "web_search_stub", "status": "started"})
+                web = await self._tool_with_retry("retrieval", "web_search_stub", {"query": self.context.query})
+                await stream_callback({"type": "tool_in_flight", "tool": "web_search_stub", "status": "completed"})
+                retrieve = RetrievalAugmentedAgent(self.context, self.budget_manager)
+                ret_out = await retrieve.run({"query": self.context.query, "search_results": web["selected"]})
+                self._latest_outputs["retrieval"] = ret_out
+                self.context.timeline.append({"type": "tool_output", "agent_id": "retrieval", "content": web})
+                self.context.timeline.append({"type": "agent_output", "agent_id": "retrieval", "content": ret_out})
+                await stream_callback({"type": "tool", "tool": "web_search_stub", "data": web["selected"]})
+                await stream_callback({"type": "agent", "agent_id": "retrieval", "data": ret_out})
 
-        if route_plan["justification"]["features"]["requires_math"]:
-            code = await self._tool_with_retry("retrieval", "python_sandbox", {"code": "print(2 + 2)"})
-            self.context.timeline.append({"type": "tool_output", "agent_id": "retrieval", "content": code})
-            await stream_callback({"type": "tool", "tool": "python_sandbox", "data": code["selected"]})
+                if route_plan["justification"]["features"]["requires_math"]:
+                    await stream_callback({"type": "tool_in_flight", "tool": "python_sandbox", "status": "started"})
+                    code = await self._tool_with_retry("retrieval", "python_sandbox", {"code": "print(2 + 2)"})
+                    await stream_callback({"type": "tool_in_flight", "tool": "python_sandbox", "status": "completed"})
+                    self.context.timeline.append({"type": "tool_output", "agent_id": "retrieval", "content": code})
+                    await stream_callback({"type": "tool", "tool": "python_sandbox", "data": code["selected"]})
 
-        sql = await self._tool_with_retry("retrieval", "sql_lookup", {"question": "latest eval"})
-        self.context.timeline.append({"type": "tool_output", "agent_id": "retrieval", "content": sql})
-        await stream_callback({"type": "tool", "tool": "sql_lookup", "data": sql["selected"]})
+                await stream_callback({"type": "tool_in_flight", "tool": "sql_lookup", "status": "started"})
+                sql = await self._tool_with_retry("retrieval", "sql_lookup", {"question": "latest eval"})
+                await stream_callback({"type": "tool_in_flight", "tool": "sql_lookup", "status": "completed"})
+                self.context.timeline.append({"type": "tool_output", "agent_id": "retrieval", "content": sql})
+                await stream_callback({"type": "tool", "tool": "sql_lookup", "data": sql["selected"]})
+                await self._emit_budget_snapshot(stream_callback)
+                continue
 
-        critique = CritiqueAgent(self.context, self.budget_manager)
-        critique_out = await critique.run({"candidate_answer": ret_out["answer"]})
-        self.context.timeline.append({"type": "score", "agent_id": "critique", "content": critique_out})
-        await stream_callback({"type": "agent", "agent_id": "critique", "data": critique_out})
+            if agent_name == "critique":
+                retrieval_answer = self._latest_outputs.get("retrieval", {}).get("answer", "")
+                critique = CritiqueAgent(self.context, self.budget_manager)
+                critique_out = await critique.run({"candidate_answer": retrieval_answer})
+                self._latest_outputs["critique"] = critique_out
+                self.context.timeline.append({"type": "score", "agent_id": "critique", "content": critique_out})
+                await stream_callback({"type": "agent", "agent_id": "critique", "data": critique_out})
 
-        reflect = await self._tool_with_retry("critique", "self_reflection", {"scope": "all_outputs"})
-        self.context.timeline.append({"type": "tool_output", "agent_id": "critique", "content": reflect})
-        await stream_callback({"type": "tool", "tool": "self_reflection", "data": reflect["selected"]})
+                await stream_callback({"type": "tool_in_flight", "tool": "self_reflection", "status": "started"})
+                reflect = await self._tool_with_retry("critique", "self_reflection", {"scope": "all_outputs"})
+                await stream_callback({"type": "tool_in_flight", "tool": "self_reflection", "status": "completed"})
+                self._latest_outputs["reflection"] = reflect
+                self.context.timeline.append({"type": "tool_output", "agent_id": "critique", "content": reflect})
+                await stream_callback({"type": "tool", "tool": "self_reflection", "data": reflect["selected"]})
+                await self._emit_budget_snapshot(stream_callback)
+                continue
 
-        synth = SynthesisAgent(self.context, self.budget_manager)
-        synth_out = await synth.run({"retrieval_output": ret_out, "critique_output": critique_out, "reflection": reflect})
-        self.context.timeline.append({"type": "agent_output", "agent_id": "synthesis", "content": synth_out})
-        await stream_callback({"type": "agent", "agent_id": "synthesis", "data": synth_out})
+            if agent_name == "synthesis":
+                synth = SynthesisAgent(self.context, self.budget_manager)
+                synth_out = await synth.run(
+                    {
+                        "retrieval_output": self._latest_outputs.get("retrieval", {}),
+                        "critique_output": self._latest_outputs.get("critique", {"claim_reviews": []}),
+                        "reflection": self._latest_outputs.get("reflection", {}),
+                    }
+                )
+                self._latest_outputs["synthesis"] = synth_out
+                self.context.timeline.append({"type": "agent_output", "agent_id": "synthesis", "content": synth_out})
+                await stream_callback({"type": "agent", "agent_id": "synthesis", "data": synth_out})
+                await self._emit_budget_snapshot(stream_callback)
+                continue
 
         policy_violations = {
             agent_id: budget.violations for agent_id, budget in self.context.budgets.items() if budget.violations
@@ -115,10 +164,18 @@ class Orchestrator:
             job_id=self.context.job_id,
             agent_id="orchestrator",
             event_type="job_completed",
-            payload={"input": self.context.query, "output": synth_out, "at": datetime.utcnow().isoformat()},
+            payload={
+                "input": self.context.query,
+                "output": self._latest_outputs.get("synthesis", {}),
+                "at": datetime.utcnow().isoformat(),
+            },
             policy_violations=policy_violations or {},
         )
-        return {"result": synth_out, "context": self.context, "policy_violations": policy_violations}
+        return {
+            "result": self._latest_outputs.get("synthesis", {}),
+            "context": self.context,
+            "policy_violations": policy_violations,
+        }
 
     def _dynamic_route(self, query: str) -> dict:
         features = {

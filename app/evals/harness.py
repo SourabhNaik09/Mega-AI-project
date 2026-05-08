@@ -3,11 +3,49 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.evals.scoring import score_case
 from app.evals.testcases import TEST_CASES
-from app.models import EvalCaseResult, EvalRun
+from app.models import EvalCaseResult, EvalRun, Job
 from app.services.orchestrator import Orchestrator
 
 
+async def _build_eval_diff(session: AsyncSession, base_run_id: str, new_run_id: str) -> dict:
+    base_rows = (
+        await session.execute(select(EvalCaseResult).where(EvalCaseResult.eval_run_id == base_run_id))
+    ).scalars()
+    new_rows = (
+        await session.execute(select(EvalCaseResult).where(EvalCaseResult.eval_run_id == new_run_id))
+    ).scalars()
+    base_by_case = {row.case_id: row for row in base_rows}
+    new_by_case = {row.case_id: row for row in new_rows}
+
+    case_deltas = []
+    by_dimension: dict[str, list[float]] = {}
+    for case_id, new_row in new_by_case.items():
+        base_row = base_by_case.get(case_id)
+        if base_row is None:
+            continue
+        per_dim = {}
+        for dim, new_val in new_row.scores.items():
+            old_score = base_row.scores.get(dim, {}).get("score", 0.0)
+            delta = round(new_val.get("score", 0.0) - old_score, 3)
+            per_dim[dim] = delta
+            by_dimension.setdefault(dim, []).append(delta)
+        case_deltas.append({"case_id": case_id, "delta_by_dimension": per_dim})
+
+    return {
+        "base_run_id": base_run_id,
+        "new_run_id": new_run_id,
+        "delta_by_dimension": {
+            dim: round(sum(values) / len(values), 3) if values else 0.0 for dim, values in by_dimension.items()
+        },
+        "case_deltas": case_deltas,
+    }
+
+
 async def run_eval(session: AsyncSession, only_failed_from_run_id: str | None = None) -> str:
+    previous_full_run = None
+    if not only_failed_from_run_id:
+        previous_full_run = (await session.execute(select(EvalRun).order_by(EvalRun.created_at.desc()))).scalars().first()
+
     cases = TEST_CASES
     if only_failed_from_run_id:
         rows = (
@@ -25,8 +63,16 @@ async def run_eval(session: AsyncSession, only_failed_from_run_id: str | None = 
     dimension_totals = {}
 
     for case in cases:
-        orch = Orchestrator(session, job_id=f"eval-{eval_run.id}-{case['id']}", query=case["query"])
+        eval_job_id = f"eval-{eval_run.id}-{case['id']}"
+        eval_job = Job(id=eval_job_id, query=case["query"], status="running")
+        session.add(eval_job)
+        await session.commit()
+
+        orch = Orchestrator(session, job_id=eval_job_id, query=case["query"])
         output = await orch.run(lambda _: _async_noop())
+        eval_job.status = "completed"
+        eval_job.final_answer = output["result"]["final_answer"]
+        await session.commit()
         scores = score_case(case, output)
         for dim, val in scores.items():
             dimension_totals.setdefault(dim, []).append(val["score"])
@@ -49,6 +95,9 @@ async def run_eval(session: AsyncSession, only_failed_from_run_id: str | None = 
         "by_category": {k: round(v / denom, 3) for k, v in by_category.items()},
         "by_dimension": {k: round(sum(v) / len(v), 3) for k, v in dimension_totals.items()},
     }
+    diff_base_run_id = only_failed_from_run_id or (previous_full_run.id if previous_full_run else None)
+    if diff_base_run_id:
+        summary["diff"] = await _build_eval_diff(session, diff_base_run_id, eval_run.id)
     eval_run.summary = summary
     await session.commit()
     return eval_run.id

@@ -39,6 +39,9 @@ class RewriteDecisionRequest(BaseModel):
 
 @app.post("/v1/query/stream")
 async def submit_query_stream(req: QueryRequest, session: AsyncSession = Depends(get_session)):
+    if not req.query.strip():
+        return JSONResponse(status_code=400, content=ErrorResponse.build("INVALID_QUERY", "Query must not be empty."))
+
     job = Job(query=req.query, status="running")
     session.add(job)
     await session.commit()
@@ -66,7 +69,7 @@ async def submit_query_stream(req: QueryRequest, session: AsyncSession = Depends
             job.error_code = "JOB_FAILED"
             job.error_message = str(exc)
             await session.commit()
-            await queue.put({"type": "error", "error_code": "JOB_FAILED", "message": str(exc), "job_id": job.id})
+            await queue.put({"type": "error", "error": ErrorResponse.build("JOB_FAILED", str(exc), job.id)})
 
     async def event_generator():
         task = asyncio.create_task(run_job())
@@ -92,7 +95,7 @@ async def get_execution_trace(job_id: str, session: AsyncSession = Depends(get_s
 @app.get("/v1/evals/latest")
 async def get_latest_eval_summary(session: AsyncSession = Depends(get_session)):
     latest = (await session.execute(select(EvalRun).order_by(EvalRun.created_at.desc()))).scalars().first()
-    if latest is None:
+    if latest is None or not latest.summary:
         eval_id = await run_eval(session)
         await propose_prompt_rewrite(session, eval_id)
         latest = await session.get(EvalRun, eval_id)
@@ -101,6 +104,11 @@ async def get_latest_eval_summary(session: AsyncSession = Depends(get_session)):
 
 @app.post("/v1/prompts/rewrite/decision")
 async def submit_prompt_decision(req: RewriteDecisionRequest, session: AsyncSession = Depends(get_session)):
+    if not req.rewrite_id.strip():
+        return JSONResponse(
+            status_code=400,
+            content=ErrorResponse.build("INVALID_REWRITE_ID", "rewrite_id must not be empty."),
+        )
     if req.decision not in {"approve", "reject"}:
         return JSONResponse(status_code=400, content=ErrorResponse.build("INVALID_DECISION", "Use approve or reject."))
     out = await decide_prompt_rewrite(session, req.rewrite_id, req.decision, req.note)

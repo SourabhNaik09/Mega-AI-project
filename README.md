@@ -10,14 +10,15 @@ Real-time multi-agent LLM orchestration and evaluation system (FastAPI + Postgre
 
 ## Quickstart (under 5 minutes)
 1. Ensure Docker Desktop is running.
-2. From repo root run:
+2. Create a `.env` file from `.env.example` and set values for your environment.
+3. From repo root run:
    - `docker compose up --build`
-3. API is available at `http://localhost:8000`.
-4. Adminer (log query UI) is at `http://localhost:8080`.
+4. API is available at `http://localhost:8000`.
+5. Adminer (log query UI) is at `http://localhost:8080`.
 
 ## Endpoints (exactly five)
 1. `POST /v1/query/stream`
-   - Streams SSE events: active agent, tool calls, token chunks, and job completion.
+   - Streams SSE events: active agent, `tool_in_flight` status, token chunks, context budget snapshots, and job completion.
 2. `GET /v1/jobs/{job_id}/trace`
    - Returns full ordered execution trace for a completed or failed job.
 3. `GET /v1/evals/latest`
@@ -61,6 +62,9 @@ Each tool call is logged with input/output/latency/retry/accepted.
   - context budget compliance
   - critique/final agreement
 - Eval storage includes prompt trace, tool trace, outputs, and scores for reproducible diffs.
+- Every run summary includes a `diff` object against the base run (previous full run, or source run for targeted re-evals), with:
+  - per-dimension aggregate deltas
+  - per-case per-dimension deltas
 
 ## Self-improving loop
 - Meta-loop identifies worst scoring dimension.
@@ -68,6 +72,7 @@ Each tool call is logged with input/output/latency/retry/accepted.
 - Stores proposal as pending; does not auto-apply.
 - Human approval endpoint applies rewrite.
 - Targeted re-eval endpoint reruns failed cases and stores delta-ready run data.
+- Targeted re-eval response includes explicit `delta` for auditability.
 
 ## AI collaboration attestation
 - AI assistant was used to scaffold architecture, generate service boundaries, and draft implementation.

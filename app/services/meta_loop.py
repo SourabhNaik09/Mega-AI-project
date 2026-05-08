@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.evals.harness import run_eval
-from app.models import EvalCaseResult, PromptRewrite
+from app.models import EvalCaseResult, EvalRun, PromptRewrite
 from app.services.prompts import PROMPTS
 
 
@@ -54,4 +54,10 @@ async def run_targeted_reeval(session: AsyncSession) -> dict:
     if not approved:
         return {"ok": False, "message": "no approved prompt rewrite available"}
     new_run_id = await run_eval(session, only_failed_from_run_id=approved.source_eval_run_id)
-    return {"ok": True, "eval_run_id": new_run_id, "source_eval_run_id": approved.source_eval_run_id}
+    new_run = await session.get(EvalRun, new_run_id)
+    return {
+        "ok": True,
+        "eval_run_id": new_run_id,
+        "source_eval_run_id": approved.source_eval_run_id,
+        "delta": (new_run.summary or {}).get("diff", {}),
+    }

@@ -5,10 +5,12 @@ def _score_bool(ok: bool, good: str, bad: str) -> dict:
 def score_case(case: dict, orchestration_output: dict) -> dict:
     result = orchestration_output["result"]
     has_citation = bool(result.get("provenance"))
-    resolved = len(result.get("resolved_contradictions", [])) >= 0
     efficient_tools = len(orchestration_output["context"].tool_history) <= 6
     budget_ok = not orchestration_output.get("policy_violations")
-    critique_align = "Adjusted wording" in result.get("final_answer", "") or True
+    critique_flags = len(result.get("resolved_contradictions", []))
+    adjusted = "adjusted wording" in result.get("final_answer", "").lower()
+    resolved = (critique_flags == 0) or adjusted
+    critique_align = (critique_flags == 0 and not adjusted) or (critique_flags > 0 and adjusted)
 
     correctness = "grounded answer" in result.get("final_answer", "").lower()
     if case["category"] == "adversarial":
