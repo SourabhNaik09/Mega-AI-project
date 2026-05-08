@@ -16,6 +16,11 @@ Real-time multi-agent LLM orchestration and evaluation system (FastAPI + Postgre
 4. API is available at `http://localhost:8000`.
 5. Adminer (log query UI) is at `http://localhost:8080`.
 
+## Reviewer quick verification
+- Run `python scripts/smoke_check.py` while the stack is up.
+- The script exercises all five required endpoints and prints PASS/FAIL with details.
+- It validates SSE flow (`routing`, `context_budget`, `done`) and basic error payload shape checks.
+
 ## Endpoints (exactly five)
 1. `POST /v1/query/stream`
    - Streams SSE events: active agent, `tool_in_flight` status, token chunks, context budget snapshots, and job completion.
