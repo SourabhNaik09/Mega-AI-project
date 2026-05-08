@@ -1,10 +1,23 @@
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import EventLog
 from app.services.utils import stable_hash
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, tuple):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 async def log_event(
@@ -18,17 +31,18 @@ async def log_event(
     token_count: int | None = None,
     policy_violations: dict | None = None,
 ) -> None:
+    payload_safe = _json_safe(payload)
     row = EventLog(
         job_id=job_id,
         timestamp=datetime.utcnow(),
         agent_id=agent_id,
         event_type=event_type,
-        input_hash=stable_hash(payload.get("input", "")),
-        output_hash=stable_hash(payload.get("output", "")),
+        input_hash=stable_hash(payload_safe.get("input", "")),
+        output_hash=stable_hash(payload_safe.get("output", "")),
         latency_ms=latency_ms,
         token_count=token_count,
         policy_violations=policy_violations or {},
-        payload=payload,
+        payload=payload_safe,
     )
     session.add(row)
     await session.commit()

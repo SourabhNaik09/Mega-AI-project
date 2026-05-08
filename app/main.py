@@ -52,7 +52,7 @@ async def submit_query_stream(req: QueryRequest, session: AsyncSession = Depends
     async def callback(event: dict):
         await queue.put(event)
         if event.get("type") == "agent":
-            text = json.dumps(event.get("data", {}))
+            text = json.dumps(event.get("data", {}), default=str)
             for token in text.split():
                 await queue.put({"type": "token", "agent_id": event.get("agent_id"), "token": token})
 
@@ -75,7 +75,7 @@ async def submit_query_stream(req: QueryRequest, session: AsyncSession = Depends
         task = asyncio.create_task(run_job())
         while True:
             event = await queue.get()
-            yield f"data: {json.dumps({**event, 'job_id': job.id})}\n\n"
+            yield f"data: {json.dumps({**event, 'job_id': job.id}, default=str)}\n\n"
             if event["type"] in {"done", "error"}:
                 break
         await task

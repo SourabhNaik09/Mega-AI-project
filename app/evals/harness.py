@@ -7,6 +7,19 @@ from app.models import EvalCaseResult, EvalRun, Job
 from app.services.orchestrator import Orchestrator
 
 
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if hasattr(value, "isoformat"):
+        try:
+            return value.isoformat()
+        except Exception:  # noqa: BLE001
+            return str(value)
+    return value
+
+
 async def _build_eval_diff(session: AsyncSession, base_run_id: str, new_run_id: str) -> dict:
     base_rows = (
         await session.execute(select(EvalCaseResult).where(EvalCaseResult.eval_run_id == base_run_id))
@@ -82,9 +95,9 @@ async def run_eval(session: AsyncSession, only_failed_from_run_id: str | None = 
             case_id=case["id"],
             category=case["category"],
             prompt_trace={"query": case["query"]},
-            tool_trace={"tool_history": output["context"].tool_history},
+            tool_trace={"tool_history": _json_safe(output["context"].tool_history)},
             scores=scores,
-            output=output["result"],
+            output=_json_safe(output["result"]),
         )
         session.add(row)
         await session.commit()
