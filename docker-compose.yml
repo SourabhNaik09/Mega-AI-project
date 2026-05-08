@@ -1,0 +1,47 @@
+services:
+  api:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    environment:
+      APP_ENV: docker
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/mega_ai
+      WORKER_POLL_INTERVAL_SECONDS: "1"
+      DEFAULT_AGENT_BUDGET_TOKENS: "2200"
+      MAX_TOOL_RETRIES: "2"
+    depends_on:
+      - db
+
+  worker:
+    build: .
+    command: python -m app.worker
+    environment:
+      APP_ENV: docker
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/mega_ai
+      WORKER_POLL_INTERVAL_SECONDS: "1"
+      DEFAULT_AGENT_BUDGET_TOKENS: "2200"
+      MAX_TOOL_RETRIES: "2"
+    depends_on:
+      - db
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: mega_ai
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+  log_ui:
+    image: adminer:latest
+    ports:
+      - "8080:8080"
+    depends_on:
+      - db
+
+volumes:
+  pg_data:
